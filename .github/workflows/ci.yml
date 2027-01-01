@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   workflow_dispatch:
@@ -9,8 +10,52 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  changes:
+    name: detect changes
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_LABELS || '["ubuntu-latest"]') }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      # Fails open: if the changed files cannot be listed, everything runs.
+      - id: diff
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          base=""
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            base="HEAD^1"
+          elif [ "$GITHUB_EVENT_NAME" = push ] && git fetch -q --no-tags --depth=1 origin "$BEFORE"; then
+            base="$BEFORE"
+          fi
+          files=""
+          if [ -n "$base" ]; then
+            files=$(git -c core.quotePath=false diff --no-renames --name-only "$base" HEAD) || files=""
+          fi
+          decide() {
+            local value=true rc=0
+            if [ -n "$files" ]; then
+              printf '%s\n' "$files" | grep -qvE "$2" || rc=$?
+              if [ "$rc" = 1 ]; then value=false; fi
+            fi
+            echo "$1=$value" | tee -a "$GITHUB_OUTPUT"
+          }
+          decide code '\.md$|^docs/|(^|/)LICENSE$'
+
   r-package:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ${{ fromJSON(vars.CI_RUNNER_LABELS || '["ubuntu-latest"]') }}
     container:
       image: rocker/r-ver:4.4.1
